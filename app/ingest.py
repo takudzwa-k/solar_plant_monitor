@@ -40,7 +40,9 @@ def ingest_readings(
     """Validate and ingest a batch of readings for one device in a single transaction.
 
     - Valid new readings are inserted into `readings`.
-    - Duplicate readings (same device_id, ts, metric) are ignored safely.
+    - Duplicate readings (same device_id, ts, metric, and value) are ignored safely.
+    - Conflicting readings (same device_id, ts, metric, but different value) keep
+      the stored value and are recorded in `rejected_readings`.
     - Invalid readings are recorded in `rejected_readings` with a clear reason.
     - Unknown device_id raises ValueError.
     """
@@ -76,6 +78,8 @@ def ingest_readings(
                 )
 
                 if check.is_valid:
+                    ts_utc = ts.astimezone(timezone.utc)
+                    num_value = float(value)
                     cur.execute(
                         """
                         INSERT INTO readings (device_id, ts, metric, value)
@@ -84,15 +88,41 @@ def ingest_readings(
                         """,
                         (
                             device_id,
-                            ts.astimezone(timezone.utc),
+                            ts_utc,
                             metric,
-                            float(value),
+                            num_value,
                         ),
                     )
                     if cur.rowcount == 1:
                         inserted += 1
                     else:
-                        duplicates += 1
+                        cur.execute(
+                            """
+                            SELECT value
+                            FROM readings
+                            WHERE device_id = %s AND ts = %s AND metric = %s
+                            """,
+                            (device_id, ts_utc, metric),
+                        )
+                        existing = cur.fetchone()
+                        if existing is not None and existing[0] == num_value:
+                            duplicates += 1
+                        else:
+                            cur.execute(
+                                """
+                                INSERT INTO rejected_readings
+                                    (device_id, ts, metric, value, reason)
+                                VALUES (%s, %s, %s, %s, %s)
+                                """,
+                                (
+                                    device_id,
+                                    ts_utc,
+                                    metric,
+                                    num_value,
+                                    "conflicts with stored value",
+                                ),
+                            )
+                            rejected += 1
                 else:
                     db_ts = ts if isinstance(ts, datetime) else None
                     db_metric = (

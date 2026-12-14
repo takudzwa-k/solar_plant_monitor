@@ -126,3 +126,81 @@ def test_failing_insert_rolls_back_entire_batch(
         assert cur.fetchone()[0] == 0
         cur.execute("SELECT COUNT(*) FROM rejected_readings")
         assert cur.fetchone()[0] == 0
+
+
+def test_same_key_same_value_counted_as_duplicate(
+    db_conn: psycopg.Connection, sample_site: dict
+) -> None:
+    inverter_id = sample_site["inverter_id"]
+    ts = FIXED_NOW - timedelta(minutes=10)
+    reading = [Reading(ts=ts, metric="ac_power_kw", value=14.25)]
+
+    first = ingest_readings(db_conn, inverter_id, reading, now=FIXED_NOW)
+    assert first.inserted == 1
+    assert first.duplicates == 0
+    assert first.rejected == 0
+
+    second = ingest_readings(db_conn, inverter_id, reading, now=FIXED_NOW)
+    assert second.inserted == 0
+    assert second.duplicates == 1
+    assert second.rejected == 0
+
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "SELECT value FROM readings WHERE device_id = %s AND ts = %s AND metric = 'ac_power_kw'",
+            (inverter_id, ts),
+        )
+        assert cur.fetchall() == [(14.25,)]
+        cur.execute("SELECT COUNT(*) FROM rejected_readings")
+        assert cur.fetchone()[0] == 0
+
+
+def test_same_key_different_value_keeps_original_and_audits_conflict_twice(
+    db_conn: psycopg.Connection, sample_site: dict
+) -> None:
+    inverter_id = sample_site["inverter_id"]
+    ts = FIXED_NOW - timedelta(minutes=10)
+
+    initial = ingest_readings(
+        db_conn,
+        inverter_id,
+        [Reading(ts=ts, metric="ac_power_kw", value=14.25)],
+        now=FIXED_NOW,
+    )
+    assert initial.inserted == 1
+    assert initial.duplicates == 0
+    assert initial.rejected == 0
+
+    conflicting = [Reading(ts=ts, metric="ac_power_kw", value=18.75)]
+
+    # First conflicting send: keep original 14.25, record 18.75 as rejected.
+    first_conflict = ingest_readings(db_conn, inverter_id, conflicting, now=FIXED_NOW)
+    assert first_conflict.inserted == 0
+    assert first_conflict.duplicates == 0
+    assert first_conflict.rejected == 1
+
+    # Second identical conflicting send: still conflicts with original 14.25, recorded again.
+    second_conflict = ingest_readings(db_conn, inverter_id, conflicting, now=FIXED_NOW)
+    assert second_conflict.inserted == 0
+    assert second_conflict.duplicates == 0
+    assert second_conflict.rejected == 1
+
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "SELECT value FROM readings WHERE device_id = %s AND ts = %s AND metric = 'ac_power_kw'",
+            (inverter_id, ts),
+        )
+        assert cur.fetchall() == [(14.25,)]
+
+        cur.execute(
+            """
+            SELECT device_id, ts, metric, value, reason
+            FROM rejected_readings
+            ORDER BY id
+            """
+        )
+        rejected_rows = cur.fetchall()
+        assert rejected_rows == [
+            (inverter_id, ts, "ac_power_kw", 18.75, "conflicts with stored value"),
+            (inverter_id, ts, "ac_power_kw", 18.75, "conflicts with stored value"),
+        ]
