@@ -11,6 +11,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Sequence
 from zoneinfo import ZoneInfo
 
+from app.alarms import (
+    find_low_output_inverters,
+    find_quiet_inverters,
+    find_underperforming_inverters,
+)
 from app.db import get_connection, reset_schema
 from app.energy import energy_kwh
 from app.ingest import ingest_readings
@@ -218,6 +223,122 @@ def cmd_status(*, now: Optional[datetime] = None) -> int:
     return 0
 
 
+def _parse_aware_datetime(value: str) -> datetime:
+    """Parse an ISO-8601 timestamp string and require a timezone offset."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid ISO-8601 timestamp for --at: {value!r}"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise argparse.ArgumentTypeError(
+            "Timestamp for --at must include a timezone "
+            "(e.g. 2026-12-15T12:00:00+02:00 or 2026-12-15T10:00:00Z)"
+        )
+    return parsed
+
+
+def cmd_alarms(*, at: Optional[datetime] = None) -> int:
+    """Print quiet, underperforming, and low-output inverter alarms, or 'No alarms'."""
+    check_time = at if at is not None else datetime.now(timezone.utc)
+    if check_time.tzinfo is None or check_time.utcoffset() is None:
+        raise ValueError("Check time 'at' must include a timezone")
+
+    with get_connection() as conn:
+        quiet_alarms = find_quiet_inverters(conn, at=check_time)
+        underperforming_alarms = find_underperforming_inverters(conn, at=check_time)
+        low_output_alarms = find_low_output_inverters(conn, at=check_time)
+
+    if not quiet_alarms and not underperforming_alarms and not low_output_alarms:
+        print("No alarms")
+        return 0
+
+    printed_any = False
+
+    if quiet_alarms:
+        rows_out: list[tuple[str, str]] = []
+        for alarm in quiet_alarms:
+            if alarm.last_reading_ts is None:
+                last_str = "never"
+            else:
+                local_ts = alarm.last_reading_ts.astimezone(
+                    ZoneInfo(alarm.site_timezone)
+                )
+                last_str = local_ts.strftime("%Y-%m-%d %H:%M:%S %Z")
+            rows_out.append((alarm.device_name, last_str))
+
+        headers = ("Quiet Inverter", "Last Reading")
+        widths = [
+            max(len(headers[i]), *(len(r[i]) for r in rows_out))
+            for i in range(2)
+        ]
+
+        print("  ".join(headers[i].ljust(widths[i]) for i in range(2)))
+        print("  ".join("-" * widths[i] for i in range(2)))
+        for row in rows_out:
+            print("  ".join(row[i].ljust(widths[i]) for i in range(2)))
+        printed_any = True
+
+    if underperforming_alarms:
+        if printed_any:
+            print()
+        print("Underperforming Inverters")
+        under_rows: list[tuple[str, str, str, str]] = []
+        for alarm in underperforming_alarms:
+            ratio_pct = (alarm.power_kw / alarm.peer_avg_kw) * 100.0
+            under_rows.append(
+                (
+                    alarm.device_name,
+                    f"{alarm.power_kw:.2f} kW",
+                    f"{alarm.peer_avg_kw:.2f} kW",
+                    f"{ratio_pct:.1f}%",
+                )
+            )
+
+        under_headers = ("Device", "Power", "Peer Avg", "Ratio")
+        under_widths = [
+            max(len(under_headers[i]), *(len(r[i]) for r in under_rows))
+            for i in range(4)
+        ]
+
+        print("  ".join(under_headers[i].ljust(under_widths[i]) for i in range(4)))
+        print("  ".join("-" * under_widths[i] for i in range(4)))
+        for row in under_rows:
+            print("  ".join(row[i].ljust(under_widths[i]) for i in range(4)))
+        printed_any = True
+
+    if low_output_alarms:
+        if printed_any:
+            print()
+        print("Low Output vs Sunlight")
+        low_rows: list[tuple[str, str, str, str, str]] = []
+        for alarm in low_output_alarms:
+            ratio_pct = (alarm.power_kw / alarm.expected_kw) * 100.0
+            low_rows.append(
+                (
+                    alarm.device_name,
+                    f"{alarm.power_kw:.2f} kW",
+                    f"{alarm.expected_kw:.2f} kW",
+                    f"{alarm.irradiance_wm2:.1f} W/m2",
+                    f"{ratio_pct:.1f}%",
+                )
+            )
+
+        low_headers = ("Device", "Power", "Expected", "Irradiance", "Ratio")
+        low_widths = [
+            max(len(low_headers[i]), *(len(r[i]) for r in low_rows))
+            for i in range(5)
+        ]
+
+        print("  ".join(low_headers[i].ljust(low_widths[i]) for i in range(5)))
+        print("  ".join("-" * low_widths[i] for i in range(5)))
+        for row in low_rows:
+            print("  ".join(row[i].ljust(low_widths[i]) for i in range(5)))
+
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -253,6 +374,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show latest readings and today's energy per device.",
     )
 
+    alarms_parser = subparsers.add_parser(
+        "alarms",
+        help="Show quiet and underperforming inverter alarms.",
+    )
+    alarms_parser.add_argument(
+        "--at",
+        type=_parse_aware_datetime,
+        default=None,
+        help=(
+            "Check time as an ISO-8601 timestamp with timezone "
+            "(e.g. 2026-12-15T12:00:00+02:00). Defaults to now."
+        ),
+    )
+
     return parser
 
 
@@ -267,6 +402,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_simulate(days=args.days, seed=args.seed)
     if args.command == "status":
         return cmd_status()
+    if args.command == "alarms":
+        return cmd_alarms(at=args.at)
     return 1
 
 
